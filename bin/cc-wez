@@ -1,0 +1,415 @@
+#!/usr/bin/env python3
+"""cc-wez: track and drive Claude Code sessions running in WezTerm panes.
+
+Subcommands:
+  hook   Claude Code hook handler; records per-pane session state.
+  spawn  Open a new WezTerm tab running `claude "<prompt>"`.
+  list   Show the state of every tracked session.
+  send   Type a follow-up message into a session's pane.
+"""
+
+import argparse
+import json
+import os
+import shlex
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+STATE_DIR = Path(
+    os.environ.get("CC_WEZ_STATE_DIR")
+    or Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state") / "cc-wez/panes"
+)
+WEZTERM_APP_BIN = "/Applications/WezTerm.app/Contents/MacOS/wezterm"
+PROMPT_PREVIEW_LEN = 160
+MESSAGE_PREVIEW_LEN = 200
+
+# Hook event -> state. None means "ignore this event".
+EVENT_STATES = {
+    "SessionStart": "idle",
+    "UserPromptSubmit": "working",
+    "PreToolUse": "working",
+    "PostToolUse": "working",
+    "PermissionRequest": "needs_input",
+    "Notification": "needs_input",
+    "Stop": "done",
+    "StopFailure": "error",
+    "SubagentStop": None,
+}
+
+
+def _now_ms():
+    return int(time.time() * 1000)
+
+
+def _truncate(text, limit):
+    text = " ".join(str(text).split())
+    return text if len(text) <= limit else text[: limit - 1] + "…"
+
+
+def state_path(pane_id, state_dir=None):
+    return Path(state_dir or STATE_DIR) / f"{int(pane_id)}.json"
+
+
+def read_state(pane_id, state_dir=None):
+    try:
+        with open(state_path(pane_id, state_dir), encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def write_state(pane_id, record, state_dir=None):
+    """Atomically replace the state file so readers never see a partial write."""
+    path = state_path(pane_id, state_dir)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(record, f)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def remove_state(pane_id, state_dir=None):
+    try:
+        state_path(pane_id, state_dir).unlink()
+    except FileNotFoundError:
+        pass
+
+
+def apply_event(prev, event, pane_id, now_ms):
+    """Return the new state record for `event`, or None to delete the record.
+
+    Returns `prev` unchanged when the event should be ignored.
+    """
+    name = event.get("hook_event_name", "")
+    if name == "SessionEnd":
+        return None
+    if name not in EVENT_STATES or EVENT_STATES[name] is None:
+        return prev
+
+    state = EVENT_STATES[name]
+    if name == "Notification" and event.get("notification_type") == "idle_prompt":
+        # "Claude is waiting for your input" after a finished turn: not a blocker.
+        state = "done"
+
+    # A new session in a pane that had a different one starts from a clean record.
+    session_id = event.get("session_id")
+    if prev.get("session_id") and session_id and prev.get("session_id") != session_id:
+        prev = {"title": prev.get("title")} if name == "SessionStart" else {}
+
+    record = dict(prev)
+    record.update(
+        pane_id=int(pane_id),
+        session_id=session_id or prev.get("session_id"),
+        cwd=event.get("cwd") or prev.get("cwd"),
+        state=state,
+        updated_at=now_ms,
+    )
+    if prev.get("state") != state or "state_since" not in prev:
+        record["state_since"] = now_ms
+
+    if name == "UserPromptSubmit":
+        record["last_prompt"] = _truncate(event.get("prompt", ""), PROMPT_PREVIEW_LEN)
+        record["message"] = None
+        record["tool"] = None
+    elif name in ("PreToolUse", "PostToolUse"):
+        record["tool"] = event.get("tool_name")
+        record["message"] = None
+    elif name == "Notification" and state == "done":
+        # idle_prompt notification: keep showing the last prompt, not boilerplate.
+        record["message"] = None
+    elif name in ("PermissionRequest", "Notification"):
+        msg = event.get("message")
+        if not msg and name == "PermissionRequest":
+            msg = f"Permission requested: {event.get('tool_name') or 'tool'}"
+        record["message"] = _truncate(msg or "", MESSAGE_PREVIEW_LEN) or None
+    elif name in ("Stop", "SessionStart"):
+        record["tool"] = None
+        record["message"] = None
+    elif name == "StopFailure":
+        err = event.get("error") or event.get("message") or "Turn failed"
+        record["message"] = _truncate(err, MESSAGE_PREVIEW_LEN)
+    return record
+
+
+def cmd_hook(_args):
+    # Hooks must never break or slow Claude: swallow everything, print nothing.
+    try:
+        pane_id = os.environ.get("WEZTERM_PANE", "")
+        if not pane_id.isdigit():
+            return 0
+        raw = sys.stdin.read()
+        event = json.loads(raw) if raw.strip() else {}
+        if not isinstance(event, dict):
+            return 0
+        prev = read_state(pane_id)
+        record = apply_event(prev, event, pane_id, _now_ms())
+        if record is None:
+            remove_state(pane_id)
+        elif record is not prev:
+            write_state(pane_id, record)
+    except Exception:
+        pass
+    return 0
+
+
+# ---------------------------------------------------------------- wezterm cli
+
+
+def find_wezterm():
+    found = shutil.which("wezterm")
+    if found:
+        return found
+    if os.access(WEZTERM_APP_BIN, os.X_OK):
+        return WEZTERM_APP_BIN
+    sys.exit("cc-wez: wezterm binary not found on PATH or in /Applications/WezTerm.app")
+
+
+def wezterm_cli(*args, input_text=None, env=None):
+    proc = subprocess.run(
+        [find_wezterm(), "cli", *args],
+        input=input_text,
+        capture_output=True,
+        text=True,
+        env=env,
+    )
+    if proc.returncode != 0:
+        sys.exit(f"cc-wez: wezterm cli {args[0]} failed: {proc.stderr.strip()}")
+    return proc.stdout
+
+
+def live_panes():
+    """Map pane_id -> pane info from `wezterm cli list`."""
+    return {p["pane_id"]: p for p in json.loads(wezterm_cli("list", "--format", "json"))}
+
+
+# ---------------------------------------------------------------------- spawn
+
+
+def build_claude_command(prompt, permission_mode=None, model=None, shell="zsh"):
+    """argv for wezterm to run: a login shell that runs claude, then stays open."""
+    claude = ["claude"]
+    if permission_mode:
+        claude += ["--permission-mode", permission_mode]
+    if model:
+        claude += ["--model", model]
+    if prompt:
+        # `--` stops option parsing so a prompt starting with "-" stays a prompt.
+        claude += ["--", prompt]
+    script = f"{shlex.join(claude)}; exec {shlex.quote(shell)} -l"
+    return [shell, "-lic", script]
+
+
+# Variables Claude Code sets for its own child processes. `wezterm cli spawn`
+# forwards the caller's environment to the new pane, so without this a session
+# spawned from inside Claude would inherit the parent's session id, messaging
+# socket/token and child-session marker.
+_INHERITED_AGENT_VARS = {"CLAUDECODE", "AI_AGENT", "GIT_EDITOR", "NoDefaultCurrentDirectoryInExePath"}
+
+
+def clean_spawn_env(environ):
+    return {
+        k: v
+        for k, v in environ.items()
+        if not k.startswith("CLAUDE_") and k not in _INHERITED_AGENT_VARS
+    }
+
+
+def git_toplevel(path):
+    proc = subprocess.run(
+        ["git", "-C", str(path), "rev-parse", "--show-toplevel"],
+        capture_output=True,
+        text=True,
+    )
+    if proc.returncode != 0:
+        return None
+    return Path(proc.stdout.strip())
+
+
+def worktree_path(repo_root, branch):
+    return Path(repo_root) / "worktrees" / branch.replace("/", "-")
+
+
+def ensure_worktree(cwd, branch):
+    root = git_toplevel(cwd)
+    if root is None:
+        sys.exit(f"cc-wez: --worktree needs a git repo, but {cwd} is not inside one")
+    # If cwd is already inside a worktree, create the new one next to the main checkout.
+    common = subprocess.run(
+        ["git", "-C", str(root), "rev-parse", "--path-format=absolute", "--git-common-dir"],
+        capture_output=True,
+        text=True,
+    )
+    if common.returncode == 0 and common.stdout.strip():
+        main_root = Path(common.stdout.strip()).parent
+        if (main_root / ".git").exists():
+            root = main_root
+    target = worktree_path(root, branch)
+    if target.exists():
+        if git_toplevel(target) is None:
+            sys.exit(f"cc-wez: {target} exists but is not a git worktree")
+        return target
+    has_branch = (
+        subprocess.run(
+            ["git", "-C", str(root), "rev-parse", "--verify", "--quiet", f"refs/heads/{branch}"],
+            capture_output=True,
+        ).returncode
+        == 0
+    )
+    cmd = ["git", "-C", str(root), "worktree", "add", str(target)]
+    cmd += [branch] if has_branch else ["-b", branch]
+    proc = subprocess.run(cmd, capture_output=True, text=True)
+    if proc.returncode != 0:
+        sys.exit(f"cc-wez: git worktree add failed: {proc.stderr.strip()}")
+    return target
+
+
+def cmd_spawn(args):
+    prompt = args.prompt
+    if prompt is None and not sys.stdin.isatty():
+        prompt = sys.stdin.read()
+    prompt = (prompt or "").strip()
+
+    cwd = Path(args.cwd or os.getcwd()).expanduser().resolve()
+    if not cwd.is_dir():
+        sys.exit(f"cc-wez: --cwd {cwd} is not a directory")
+    if args.worktree:
+        cwd = ensure_worktree(cwd, args.worktree)
+
+    spawn_args = ["spawn", "--cwd", str(cwd)]
+    if args.new_window:
+        spawn_args.append("--new-window")
+    spawn_args += ["--", *build_claude_command(prompt, args.permission_mode, args.model)]
+    pane_id = int(wezterm_cli(*spawn_args, env=clean_spawn_env(os.environ)).strip())
+
+    title = args.title or (args.worktree or cwd.name)
+    wezterm_cli("set-tab-title", "--pane-id", str(pane_id), title)
+
+    # Seed the record so the session shows up before claude's first hook fires.
+    # Merge rather than overwrite: SessionStart may already have written it.
+    record = read_state(pane_id)
+    record.setdefault("pane_id", pane_id)
+    record.setdefault("cwd", str(cwd))
+    record.setdefault("state", "working" if prompt else "idle")
+    record.setdefault("state_since", _now_ms())
+    record.setdefault("updated_at", _now_ms())
+    if prompt:
+        record.setdefault("last_prompt", _truncate(prompt, PROMPT_PREVIEW_LEN))
+    record["title"] = title
+    write_state(pane_id, record)
+
+    print(json.dumps({"pane_id": pane_id, "tab_title": title, "cwd": str(cwd)}))
+    return 0
+
+
+# ----------------------------------------------------------------------- list
+
+
+def load_states(state_dir=None):
+    out = []
+    d = Path(state_dir or STATE_DIR)
+    if not d.is_dir():
+        return out
+    for f in d.glob("*.json"):
+        if f.stem.isdigit():
+            rec = read_state(f.stem, d)
+            if rec:
+                rec["pane_id"] = int(f.stem)
+                out.append(rec)
+    return out
+
+
+def _age(ms):
+    secs = max(0, int(time.time() - ms / 1000))
+    if secs < 60:
+        return f"{secs}s"
+    if secs < 3600:
+        return f"{secs // 60}m"
+    return f"{secs // 3600}h{(secs % 3600) // 60:02d}m"
+
+
+def cmd_list(args):
+    panes = live_panes()
+    states = []
+    for rec in load_states():
+        if rec["pane_id"] not in panes:
+            remove_state(rec["pane_id"])
+            continue
+        pane = panes[rec["pane_id"]]
+        rec["tab_id"] = pane.get("tab_id")
+        rec["window_id"] = pane.get("window_id")
+        rec["title"] = rec.get("title") or pane.get("tab_title") or None
+        states.append(rec)
+    states.sort(key=lambda r: r["pane_id"])
+
+    if args.json:
+        print(json.dumps(states, indent=2))
+        return 0
+    if not states:
+        print("No Claude sessions tracked.")
+        return 0
+    for r in states:
+        detail = r.get("message") or r.get("last_prompt") or ""
+        print(
+            f"pane {r['pane_id']:>3}  {r.get('state', '?'):<11} {_age(r.get('state_since', _now_ms())):>6}  "
+            f"{(r.get('title') or Path(r.get('cwd') or '').name):<24.24}  {detail}"
+        )
+    return 0
+
+
+# ----------------------------------------------------------------------- send
+
+
+def cmd_send(args):
+    text = args.text if args.text is not None else sys.stdin.read()
+    text = text.rstrip("\n")
+    if not text:
+        sys.exit("cc-wez: nothing to send")
+    if args.pane_id not in live_panes():
+        sys.exit(f"cc-wez: pane {args.pane_id} does not exist")
+    # Bracketed paste keeps multi-line text as one message; the separate CR submits it.
+    wezterm_cli("send-text", "--pane-id", str(args.pane_id), input_text=text)
+    time.sleep(0.1)
+    wezterm_cli("send-text", "--pane-id", str(args.pane_id), "--no-paste", input_text="\r")
+    return 0
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(prog="cc-wez", description=__doc__.splitlines()[0])
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    sub.add_parser("hook", help="Claude Code hook handler (reads hook JSON on stdin)")
+
+    sp = sub.add_parser("spawn", help="open a new tab running claude with a prompt")
+    sp.add_argument("--prompt", help="initial instruction (default: read stdin)")
+    sp.add_argument("--cwd", help="working directory (default: current)")
+    sp.add_argument("--worktree", metavar="BRANCH", help="run in <repo>/worktrees/BRANCH")
+    sp.add_argument("--title", help="tab title (default: worktree branch or dir name)")
+    sp.add_argument("--permission-mode", help="passed to claude --permission-mode")
+    sp.add_argument("--model", help="passed to claude --model")
+    sp.add_argument("--new-window", action="store_true", help="open in a new window")
+
+    lp = sub.add_parser("list", help="show tracked sessions")
+    lp.add_argument("--json", action="store_true", help="machine-readable output")
+
+    sd = sub.add_parser("send", help="send a follow-up message to a session")
+    sd.add_argument("--pane-id", type=int, required=True)
+    sd.add_argument("text", nargs="?", help="message (default: read stdin)")
+
+    args = parser.parse_args(argv)
+    return {"hook": cmd_hook, "spawn": cmd_spawn, "list": cmd_list, "send": cmd_send}[args.cmd](args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
