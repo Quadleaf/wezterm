@@ -15,6 +15,13 @@ Project specifics (repos, ticket system, standing rules, QA steps, what "done"
 means) come from the user or the project's own docs and memory. Put them in
 the standing-rules brief; this skill stays generic.
 
+**Project rules win.** Wherever the repo or project has its own guidelines
+(CLAUDE.md, task-completion or close-out docs, runbooks, memory, the user's
+standing rules), follow them over this skill's defaults. That applies to every
+step, including spawning, merging and close-out. Read them before spawning the
+first worker, and point each worker at them in the brief. This skill only fills
+in where the project says nothing.
+
 ## Setup (every Bash call)
 
 ```bash
@@ -216,13 +223,34 @@ After each answer:
    `Tab 92 ABC-101 - working (QA in browser), 12m` /
    `Tab 94 ABC-102 - waiting on you: permission for Bash (git push)` /
    `Tab 93 ABC-103 - done: PR #123 open, CI green`.
-3. **Close finished tabs** once their work is wrapped (merged, report delivered,
-   or the user says so), and only when they're `done` with no open question:
-   `wezterm cli kill-pane --pane-id N`. If unsure whether the user still wants it, ask.
+3. **Close finished tabs** once their work is wrapped (see Close-out below).
 4. Keep notes current: the roster in your scratchpad, and durable facts (decisions,
    PR numbers, follow-ups) in the project's memory or notes, wherever that project
    keeps them.
 5. Re-arm the watcher.
+
+## Close-out
+
+If the project has its own close-out or post-merge steps (task-completion
+docs, CLAUDE.md, standing rules), they define what "wrapped" means. Follow
+them, and make sure the worker's brief told it to. The defaults below apply
+only where the project is silent.
+
+1. **Confirm it's really finished.** Read the worker's final summary (from the
+   transcript, see step 3). Its deliverable should be done: PR merged (or
+   opened, if merging isn't its job), report delivered, or the user said to stop.
+   Nothing should be waiting on a follow-up the worker said it would do.
+2. **Confirm it cleaned up after itself.** Any worktree or branch it created is
+   removed or intentionally kept, any local services or background jobs it
+   started are stopped, and no uncommitted work is left behind. If not, ask the
+   worker to do it (`cc-wez send` while it's `done`), then wait for it to finish.
+3. **Record the outcome.** Update your roster, and write durable facts (PR
+   numbers, decisions, follow-ups, anything still owed) to the project's notes
+   or memory.
+4. **Close the tab**, only when it's `done` with no open question or permission
+   prompt: `wezterm cli kill-pane --pane-id N`. If you're unsure whether the user
+   still wants it open, ask first.
+5. Tell the user in one line: `Closed tab 93 (ABC-103): PR #123 merged, worktree removed.`
 
 ## Pitfalls (learned the hard way)
 
