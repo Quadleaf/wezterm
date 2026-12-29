@@ -1,0 +1,245 @@
+#!/usr/bin/env python3
+"""rr-question: show what a cc-wez worker tab is asking, and whether it is still open.
+
+Usage: rr-question [--screen N] [--json] PANE
+
+Reads the pane's record from `cc-wez list --json`, finds the session
+transcript (~/.claude/projects/*/<session_id>.jsonl) and prints:
+  - the pane's state and whether it is blocked on a QUESTION (AskUserQuestion)
+    or a PERMISSION prompt (any other tool);
+  - the latest AskUserQuestion: every question with its header, whether it is
+    multi-select, and its options in order (labels keep "(Recommended)");
+  - whether that question is still PENDING or already resolved (answered in
+    the tab, or dismissed), with the recorded answers;
+  - anything a human typed or queued in that tab after the question was asked.
+With --screen N, also the last N non-blank lines of the visible tab.
+
+Run it immediately before typing an answer into a tab: the user sometimes
+answers in the tab directly.
+"""
+
+import argparse
+import glob
+import json
+import os
+import shutil
+import signal
+import subprocess
+import sys
+from pathlib import Path
+
+WEZTERM_APP_BIN = "/Applications/WezTerm.app/Contents/MacOS/wezterm"
+
+CLI_TIMEOUT = 30  # seconds; `wezterm cli` can hang when the mux is wedged
+
+
+def run(cmd, timeout=CLI_TIMEOUT):
+    """Run cmd; return (rc, stdout, stderr). rc is None on timeout.
+
+    The command runs in its own process group so a hung `wezterm cli`
+    grandchild (spawned by cc-wez) is killed too, not left behind.
+    """
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                            text=True, start_new_session=True)
+    try:
+        out, err = proc.communicate(timeout=timeout)
+        return proc.returncode, out, err
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except OSError:
+            pass
+        proc.communicate()
+        return None, "", f"timed out after {timeout}s"
+
+
+def _find(name, extra):
+    found = shutil.which(name)
+    if found:
+        return found
+    for path in extra:
+        if path and os.access(path, os.X_OK):
+            return str(path)
+    return None
+
+
+def find_cc_wez():
+    found = _find("cc-wez", [Path.home() / ".local/bin/cc-wez",
+                             Path(__file__).resolve().parents[3] / "bin" / "cc-wez"])
+    if not found:
+        sys.exit("rr-question: cc-wez not found")
+    return found
+
+
+def find_wezterm():
+    return _find("wezterm", [Path.home() / ".local/bin/wezterm", WEZTERM_APP_BIN])
+
+
+def find_transcript(session_id):
+    base = Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude") / "projects"
+    hits = sorted(glob.glob(str(base / "*" / f"{glob.escape(session_id)}.jsonl")),
+                  key=lambda p: os.path.getmtime(p), reverse=True)
+    return hits[0] if hits else None
+
+
+def _text(content):
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        return "\n".join(c.get("text", "") for c in content if isinstance(c, dict))
+    return ""
+
+
+def _kind(origin):
+    return origin.get("kind") if isinstance(origin, dict) else None
+
+
+def scan(lines):
+    """Parse transcript lines; return the latest question, its resolution and later human input."""
+    question = None          # {"id", "index", "timestamp", "questions"}
+    results = {}             # tool_use_id -> {"text", "answers", "is_error"}
+    human = []               # [{"index", "timestamp", "source", "text"}]
+    for index, raw in enumerate(lines):
+        try:
+            entry = json.loads(raw)
+        except ValueError:
+            continue
+        if not isinstance(entry, dict) or entry.get("isSidechain"):
+            continue
+        etype = entry.get("type")
+        if etype == "assistant":
+            for block in (entry.get("message") or {}).get("content") or []:
+                if isinstance(block, dict) and block.get("type") == "tool_use" \
+                        and block.get("name") == "AskUserQuestion":
+                    question = {
+                        "id": block.get("id"),
+                        "index": index,
+                        "timestamp": entry.get("timestamp"),
+                        "questions": (block.get("input") or {}).get("questions") or [],
+                    }
+        elif etype == "user":
+            content = (entry.get("message") or {}).get("content")
+            if isinstance(content, list):
+                for block in content:
+                    if isinstance(block, dict) and block.get("type") == "tool_result":
+                        tur = entry.get("toolUseResult")
+                        results[block.get("tool_use_id")] = {
+                            "text": _text(block.get("content")),
+                            "answers": tur.get("answers") if isinstance(tur, dict) else None,
+                            "is_error": bool(block.get("is_error")),
+                        }
+            if _kind(entry.get("origin")) == "human" and not entry.get("isMeta"):
+                human.append({"index": index, "timestamp": entry.get("timestamp"),
+                              "source": entry.get("promptSource") or "typed",
+                              "text": _text(content)})
+        elif etype == "attachment":
+            att = entry.get("attachment")
+            if not isinstance(att, dict):
+                continue
+            if att.get("type") == "queued_command" and _kind(att.get("origin")) == "human":
+                human.append({"index": index, "timestamp": entry.get("timestamp"),
+                              "source": "queued", "text": _text(att.get("prompt"))})
+
+    out = {"question": None, "status": "none", "resolution": None, "human_input": []}
+    if question:
+        res = results.get(question["id"])
+        if res is None:
+            status = "PENDING"
+        elif res["answers"]:
+            status = "ANSWERED"
+        else:
+            status = "RESOLVED"  # dismissed, rejected or errored; read the text
+        out.update(question=question, status=status, resolution=res,
+                   human_input=[h for h in human if h["index"] > question["index"]])
+    else:
+        out["human_input"] = human[-3:]
+    return out
+
+
+def screen_tail(pane, n):
+    wez = find_wezterm()
+    if not wez:
+        return "(wezterm binary not found)"
+    rc, out, err = run([wez, "cli", "get-text", "--pane-id", str(pane)])
+    if rc != 0:
+        return f"(get-text failed: {err.strip()})"
+    rows = [r.rstrip() for r in out.splitlines() if r.strip()]
+    return "\n".join(rows[-n:])
+
+
+def render(rec, transcript, info):
+    tool = rec.get("tool") or ""
+    state = rec.get("state", "?")
+    kind = ""
+    if state == "needs_input":
+        kind = "QUESTION" if tool == "AskUserQuestion" else f"PERMISSION prompt for {tool or 'a tool'}"
+    print(f"pane {rec['pane_id']}  {rec.get('title') or ''}  state={state}"
+          + (f"  -> {kind}" if kind else "") + (f"  tool={tool}" if tool and not kind else ""))
+    print(f"transcript: {transcript or '(not found)'}")
+    q = info["question"]
+    if not q:
+        print("no AskUserQuestion in this session")
+    else:
+        print(f"\nlatest AskUserQuestion {q['id']} at {q['timestamp']}: {info['status']}")
+        total = len(q["questions"])
+        for i, item in enumerate(q["questions"], 1):
+            multi = "multi-select" if item.get("multiSelect") else "single-select"
+            print(f"\n  Q{i}/{total} [{item.get('header', '')}] ({multi})")
+            print(f"  {item.get('question', '')}")
+            for j, opt in enumerate(item.get("options") or [], 1):
+                print(f"    {j}. {opt.get('label', '')}")
+                if opt.get("description"):
+                    print(f"       {opt['description']}")
+        res = info["resolution"]
+        if res:
+            if res["answers"]:
+                print("\n  answers recorded:")
+                for k, v in res["answers"].items():
+                    print(f"    - {k[:100]} => {v}")
+            else:
+                print(f"\n  result: {res['text'][:400]}")
+    if info["human_input"]:
+        label = "human input in this tab since the question" if q else "recent human input"
+        print(f"\n{label}:")
+        for h in info["human_input"]:
+            print(f"  [{h['source']} {h['timestamp']}] {h['text'][:400]}")
+    elif q:
+        print("\nno human input in this tab since the question")
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(prog="rr-question", description=__doc__.splitlines()[0])
+    ap.add_argument("pane", type=int)
+    ap.add_argument("--screen", type=int, default=0, metavar="N",
+                    help="also print the last N non-blank lines of the tab")
+    ap.add_argument("--json", action="store_true")
+    args = ap.parse_args(argv)
+
+    rc, out, err = run([find_cc_wez(), "list", "--json"])
+    if rc != 0:
+        sys.exit(f"rr-question: cc-wez list failed: {err.strip()} (is the WezTerm GUI responding?)")
+    rec = next((r for r in json.loads(out) if r.get("pane_id") == args.pane), None)
+    if rec is None:
+        sys.exit(f"rr-question: pane {args.pane} is not tracked by cc-wez")
+
+    transcript = find_transcript(rec["session_id"]) if rec.get("session_id") else None
+    info = {"question": None, "status": "none", "resolution": None, "human_input": []}
+    if transcript:
+        with open(transcript, encoding="utf-8", errors="replace") as f:
+            info = scan(f)
+
+    if args.json:
+        out = {"pane": rec, "transcript": transcript, **info}
+        if args.screen:
+            out["screen"] = screen_tail(args.pane, args.screen)
+        print(json.dumps(out, indent=2))
+        return 0
+    render(rec, transcript, info)
+    if args.screen:
+        print(f"\n--- screen (last {args.screen} lines) ---")
+        print(screen_tail(args.pane, args.screen))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -13,6 +13,10 @@ Claude Code session status and orchestration for WezTerm.
   first tab gets that title.
 - **`cc-wez` CLI + skill**: lets a Claude session (e.g. the one in Main) spawn new
   tabs running `claude "<prompt>"`, list session states, and send follow-ups.
+- **Round-robin skill**: the main session supervises several worker tabs: it spawns
+  them from a shared standing-rules brief, watches them in the background, relays
+  each worker's questions to you one at a time as multiple choice, types your
+  answers back into the right tab, and closes tabs as they finish.
 
 ## How it works
 
@@ -59,7 +63,11 @@ anything.
      -- (turn options off with false, not nil: a nil key reads as "use the default")
    })
    ```
-4. Skill: `ln -s $PWD/skills/wezterm-sessions ~/.claude/skills/wezterm-sessions`.
+4. Skills:
+   ```sh
+   ln -s $PWD/skills/wezterm-sessions ~/.claude/skills/wezterm-sessions
+   ln -s $PWD/skills/wezterm-round-robin ~/.claude/skills/wezterm-round-robin
+   ```
 
 ## CLI
 
@@ -74,6 +82,22 @@ open after claude exits. It strips Claude Code's own environment variables
 (`CLAUDE_*`, `CLAUDECODE`, ...), because `wezterm cli spawn` forwards the
 caller's environment and the child would otherwise inherit the parent session's
 identity. `--worktree BRANCH` creates or reuses `<repo>/worktrees/BRANCH`.
+
+## Round robin (orchestrator)
+
+`skills/wezterm-round-robin/SKILL.md` describes the workflow; its scripts:
+
+```sh
+# Background watcher: exits when a watched pane changes (after arming) into
+# needs_input / error / done / idle, or goes away. Labels QUESTION vs PERMISSION.
+skills/wezterm-round-robin/scripts/rr-watch 92 93 94     # or --all
+# What is tab N asking, is it still pending, did a human type in the tab since?
+skills/wezterm-round-robin/scripts/rr-question 94 --screen 30
+```
+
+A worker blocked on AskUserQuestion and one blocked on a permission prompt both
+show `needs_input` with "Claude needs your permission"; the record's `tool`
+field (`AskUserQuestion` vs. the tool asking) tells them apart.
 
 ## Tests
 

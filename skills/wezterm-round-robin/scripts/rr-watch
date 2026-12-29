@@ -1,0 +1,189 @@
+#!/usr/bin/env python3
+"""rr-watch: block until a watched cc-wez pane needs the orchestrator.
+
+Usage: rr-watch [--interval SECS] [--max-wait SECS] (--all | PANE [PANE ...])
+
+Meant to run as a background command (Bash run_in_background) so the
+orchestrating Claude session is re-invoked when it exits.
+
+It exits, printing one line per pane, as soon as a watched pane, AFTER the
+watcher started:
+  - changed into needs_input, error, done or idle, or
+  - stopped being tracked (claude exited or the tab was closed).
+
+Panes that are already in one of those states when the watcher starts do not
+fire until they change again, so a tab parked on a question for the user (or a
+finished tab you are keeping open) does not make the loop return instantly.
+They are listed on the "armed" line instead.
+
+--all watches every tracked pane except this one ($WEZTERM_PANE), including
+panes spawned after the watcher started.
+
+After --max-wait seconds (default 3600) it prints "timeout" and exits 0; re-arm.
+If `cc-wez list` keeps failing or hanging (each call is capped at 30s) for
+5 minutes, it prints "stuck: ..." and exits 1: wezterm cli is probably wedged.
+"""
+
+import argparse
+import json
+import os
+import shutil
+import signal
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+ATTENTION_STATES = ("needs_input", "error", "done", "idle")
+STUCK_AFTER = 300  # report if cc-wez list fails or hangs this long
+
+CLI_TIMEOUT = 30  # seconds; `wezterm cli` can hang when the mux is wedged
+
+
+def run(cmd, timeout=CLI_TIMEOUT):
+    """Run cmd; return (rc, stdout, stderr). rc is None on timeout.
+
+    The command runs in its own process group so a hung `wezterm cli`
+    grandchild (spawned by cc-wez) is killed too, not left behind.
+    """
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                            text=True, start_new_session=True)
+    try:
+        out, err = proc.communicate(timeout=timeout)
+        return proc.returncode, out, err
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except OSError:
+            pass
+        proc.communicate()
+        return None, "", f"timed out after {timeout}s"
+
+
+def find_cc_wez():
+    found = shutil.which("cc-wez")
+    if found:
+        return found
+    local = Path.home() / ".local/bin/cc-wez"
+    if os.access(local, os.X_OK):
+        return str(local)
+    # skills/wezterm-round-robin/scripts/rr-watch -> repo/bin/cc-wez
+    repo = Path(__file__).resolve().parents[3] / "bin" / "cc-wez"
+    if os.access(repo, os.X_OK):
+        return str(repo)
+    sys.exit("rr-watch: cc-wez not found on PATH, in ~/.local/bin, or in the repo")
+
+
+def load_records(cc_wez):
+    """Return (pane_id -> record, None), or (None, error) if cc-wez failed or hung."""
+    rc, out, err = run([cc_wez, "list", "--json"])
+    if rc != 0:
+        return None, (err.strip() or f"exit {rc}")
+    try:
+        return {int(r["pane_id"]): r for r in json.loads(out)}, None
+    except (ValueError, KeyError, TypeError) as exc:
+        return None, f"bad JSON from cc-wez list: {exc}"
+
+
+def describe(rec):
+    tool = rec.get("tool") or ""
+    kind = ""
+    if rec.get("state") == "needs_input":
+        kind = "QUESTION" if tool == "AskUserQuestion" else f"PERMISSION({tool or '?'})"
+    detail = rec.get("message") or rec.get("last_prompt") or ""
+    parts = [str(rec["pane_id"]), rec.get("state", "?")]
+    if kind:
+        parts.append(kind)
+    parts.append(rec.get("title") or "")
+    line = "  ".join(p for p in parts if p)
+    return f"{line}  | {detail[:160]}" if detail else line
+
+
+def watched_ids(records, panes, self_pane):
+    if panes:
+        return list(panes)
+    return sorted(p for p in records if p != self_pane)
+
+
+def check(records, panes, self_pane, armed_ms, known):
+    """Return the lines to report (empty list = keep waiting).
+
+    `known` is the set of pane ids seen so far; it is updated in place so a
+    pane that vanishes is reported once, and only if it was seen alive.
+    """
+    hits = []
+    for pane in watched_ids(records, panes, self_pane):
+        rec = records.get(pane)
+        if rec is None:
+            if pane in known:
+                hits.append(f"{pane}  gone  (session ended or tab closed)")
+                known.discard(pane)
+            continue
+        known.add(pane)
+        if rec.get("state") in ATTENTION_STATES and int(rec.get("state_since") or 0) >= armed_ms:
+            hits.append(describe(rec))
+    if not panes:
+        # --all: a pane that disappeared from the list entirely.
+        for pane in sorted(known - set(records) - {self_pane}):
+            hits.append(f"{pane}  gone  (session ended or tab closed)")
+            known.discard(pane)
+    return hits
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(prog="rr-watch", description=__doc__.splitlines()[0])
+    ap.add_argument("panes", nargs="*", type=int, metavar="PANE")
+    ap.add_argument("--all", action="store_true", help="watch every tracked pane except this one")
+    ap.add_argument("--interval", type=float, default=20, help="poll interval in seconds (default 20)")
+    ap.add_argument("--max-wait", type=float, default=3600, help="give up after this many seconds (default 3600)")
+    args = ap.parse_args(argv)
+    if bool(args.panes) == bool(args.all):
+        ap.error("give pane ids or --all (not both)")
+
+    cc_wez = find_cc_wez()
+    try:
+        self_pane = int(os.environ.get("WEZTERM_PANE", ""))
+    except ValueError:
+        self_pane = None
+    armed_ms = int(time.time() * 1000)
+    deadline = time.monotonic() + args.max_wait
+
+    records, err = load_records(cc_wez)
+    if records is None:
+        print(f"cc-wez list failed: {err} (is the WezTerm GUI responding?)")
+        return 1
+
+    panes = args.panes or None
+    missing = [p for p in (panes or []) if p not in records]
+    if missing:
+        print(f"not tracked: {' '.join(map(str, missing))} (check `cc-wez list`)")
+        return 1
+    known = set(watched_ids(records, panes, self_pane))
+    parked = [describe(records[p]) for p in sorted(known) if records[p].get("state") in ATTENTION_STATES]
+    print(f"armed: watching {'all' if not panes else ' '.join(map(str, panes))}", flush=True)
+    for line in parked:
+        print(f"  already waiting (will not fire until it changes): {line}", flush=True)
+
+    failing_since = None
+    while True:
+        if records is not None:
+            failing_since = None
+            hits = check(records, panes, self_pane, armed_ms, known)
+            if hits:
+                print("\n".join(hits))
+                return 0
+        else:
+            failing_since = failing_since or time.monotonic()
+            if time.monotonic() - failing_since > STUCK_AFTER:
+                print(f"stuck: cc-wez list has failed for {STUCK_AFTER // 60}m ({err}); "
+                      "wezterm cli may be wedged. Tell the user; re-arm once `cc-wez list` works.")
+                return 1
+        if time.monotonic() > deadline:
+            print("timeout")
+            return 0
+        time.sleep(args.interval)
+        records, err = load_records(cc_wez)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
