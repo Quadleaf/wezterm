@@ -1,3 +1,4 @@
+import argparse
 import importlib.machinery
 import importlib.util
 import io
@@ -5,6 +6,7 @@ import json
 import os
 import shlex
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -102,7 +104,7 @@ class HookCommandTest(unittest.TestCase):
         if pane is not None:
             env["WEZTERM_PANE"] = pane
         return subprocess.run(
-            [str(SCRIPT), "hook"], input=payload, env=env, capture_output=True, text=True, timeout=10
+            [*([sys.executable] if os.name == "nt" else []), str(SCRIPT), "hook"], input=payload, env=env, capture_output=True, text=True, timeout=10
         )
 
     def test_writes_and_removes_state(self):
@@ -177,6 +179,45 @@ class SpawnCommandTest(unittest.TestCase):
         self.assertEqual(
             cc.clean_spawn_env(env), {"PATH": "/bin", "HOME": "/h", "WEZTERM_UNIX_SOCKET": "/s"}
         )
+
+    def test_windows_run_passes_arguments_unchanged(self):
+        prompts = ["it's \"quoted\" $HOME %PATH% `whoami` \\", "multi\nline\n\u26a0 prompt", "-dash", "/slash command"]
+        with tempfile.TemporaryDirectory() as d:
+            out = Path(d) / "argv.json"
+            fake = Path(d) / "fake.py"
+            fake.write_text(f"import json, sys; json.dump(sys.argv[1:], open({str(out)!r}, 'w'))")
+            for prompt in prompts:
+                with self.subTest(prompt=prompt):
+                    spec = cc.build_windows_command(prompt, "acceptEdits", "opus")[-1]
+                    # Stand in for claude with a script that records its arguments
+                    argv = json.loads(Path(spec).read_text(encoding="utf-8"))
+                    self.assertEqual(argv[0], "claude")
+                    Path(spec).write_text(json.dumps(["claude", str(fake), *argv[1:]]), encoding="utf-8")
+                    real_call, calls = subprocess.call, []
+
+                    def call(cmd, **kw):
+                        calls.append(cmd)
+                        return real_call(cmd, **kw) if len(calls) == 1 else 0
+
+                    with mock.patch.object(cc.shutil, "which", return_value=sys.executable), \
+                            mock.patch.object(cc, "find_git_bash", return_value="bash"), \
+                            mock.patch.object(cc.subprocess, "call", side_effect=call):
+                        cc.cmd_run(argparse.Namespace(spec=spec))
+                    self.assertEqual(
+                        json.loads(out.read_text()),
+                        ["--permission-mode", "acceptEdits", "--model", "opus", "--", prompt],
+                    )
+                    self.assertEqual(calls[1][0], "bash")
+                    self.assertFalse(Path(spec).exists())
+
+    def test_native_path(self):
+        with mock.patch.object(cc, "IS_WINDOWS", True):
+            self.assertEqual(cc.native_path("/c/repos/x"), "C:/repos/x")
+            self.assertEqual(cc.native_path("/e"), "E:/")
+            self.assertEqual(cc.native_path("C:/repos"), "C:/repos")
+            self.assertEqual(cc.native_path("/code/x"), "/code/x")
+        with mock.patch.object(cc, "IS_WINDOWS", False):
+            self.assertEqual(cc.native_path("/c/repos/x"), "/c/repos/x")
 
     def test_worktree_path(self):
         self.assertEqual(cc.worktree_path("/r", "feat/x"), Path("/r/worktrees/feat-x"))

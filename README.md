@@ -69,6 +69,29 @@ anything.
    ln -s $PWD/skills/wezterm-round-robin ~/.claude/skills/wezterm-round-robin
    ```
 
+### Install on Windows
+
+Needs Python 3, Git for Windows and WezTerm. From this repo, in PowerShell or Git Bash:
+
+```sh
+python install-windows.py --dry-run
+python install-windows.py
+```
+
+It writes launchers to `~/.local/bin`, links the skills and adds the Claude Code hooks.
+Sessions that are already open appear after their next hook event; restart any that don't.
+Then add this to
+`wezterm.lua`, before `return config`:
+
+```lua
+package.path = wezterm.home_dir .. '/source/wezterm/?.lua;' .. package.path
+require('plugin.init').apply_to_config(config, {})
+```
+
+Differences from macOS: the shortcuts are `CTRL+ALT+J` and `CTRL+ALT+M`, and spawned tabs
+end in Git Bash instead of zsh. If claude dies without ending its session, its status stays
+until the tab closes.
+
 ## CLI
 
 ```sh
@@ -102,7 +125,7 @@ field (`AskUserQuestion` vs. the tool asking) tells them apart.
 ## Tests
 
 ```sh
-python3 -m unittest discover tests
+python3 -m unittest discover tests   # `python` on Windows
 ```
 
 ## Limitations

@@ -11,6 +11,7 @@ Subcommands:
 import argparse
 import json
 import os
+import re
 import shlex
 import shutil
 import subprocess
@@ -24,6 +25,7 @@ STATE_DIR = Path(
     or Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state") / "cc-wez/panes"
 )
 WEZTERM_APP_BIN = "/Applications/WezTerm.app/Contents/MacOS/wezterm"
+IS_WINDOWS = os.name == "nt"
 PROMPT_PREVIEW_LEN = 160
 MESSAGE_PREVIEW_LEN = 200
 
@@ -71,7 +73,7 @@ def write_state(pane_id, record, state_dir=None):
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             json.dump(record, f)
-        os.replace(tmp, path)
+        _replace(tmp, path)
     except BaseException:
         try:
             os.unlink(tmp)
@@ -80,9 +82,24 @@ def write_state(pane_id, record, state_dir=None):
         raise
 
 
+def _retry_if_locked(action):
+    """Windows refuses to replace or delete a file while the plugin is reading it."""
+    for attempt in range(20):
+        try:
+            return action()
+        except PermissionError:
+            if not IS_WINDOWS or attempt == 19:
+                raise
+            time.sleep(0.02)
+
+
+def _replace(src, dst):
+    _retry_if_locked(lambda: os.replace(src, dst))
+
+
 def remove_state(pane_id, state_dir=None):
     try:
-        state_path(pane_id, state_dir).unlink()
+        _retry_if_locked(state_path(pane_id, state_dir).unlink)
     except FileNotFoundError:
         pass
 
@@ -177,16 +194,17 @@ def find_wezterm():
 
 
 def wezterm_cli(*args, input_text=None, env=None):
+    # Bytes, not text mode: Windows would turn "\n" into "\r\n" and assume a legacy encoding.
     proc = subprocess.run(
         [find_wezterm(), "cli", *args],
-        input=input_text,
+        input=None if input_text is None else input_text.encode("utf-8"),
         capture_output=True,
-        text=True,
         env=env,
     )
     if proc.returncode != 0:
-        sys.exit(f"cc-wez: wezterm cli {args[0]} failed: {proc.stderr.strip()}")
-    return proc.stdout
+        err = proc.stderr.decode("utf-8", "replace").strip()
+        sys.exit(f"cc-wez: wezterm cli {args[0]} failed: {err}")
+    return proc.stdout.decode("utf-8", "replace")
 
 
 def live_panes():
@@ -197,8 +215,7 @@ def live_panes():
 # ---------------------------------------------------------------------- spawn
 
 
-def build_claude_command(prompt, permission_mode=None, model=None, shell="zsh"):
-    """argv for wezterm to run: a login shell that runs claude, then stays open."""
+def claude_argv(prompt, permission_mode=None, model=None):
     claude = ["claude"]
     if permission_mode:
         claude += ["--permission-mode", permission_mode]
@@ -207,8 +224,60 @@ def build_claude_command(prompt, permission_mode=None, model=None, shell="zsh"):
     if prompt:
         # `--` stops option parsing so a prompt starting with "-" stays a prompt.
         claude += ["--", prompt]
+    return claude
+
+
+def build_claude_command(prompt, permission_mode=None, model=None, shell="zsh"):
+    """argv for wezterm to run: a login shell that runs claude, then stays open."""
+    claude = claude_argv(prompt, permission_mode, model)
     script = f"{shlex.join(claude)}; exec {shlex.quote(shell)} -l"
     return [shell, "-lic", script]
+
+
+def build_windows_command(prompt, permission_mode=None, model=None):
+    """argv for wezterm to run on Windows: this script's `run` command.
+
+    The claude arguments go through a file, so no shell or command-line quoting
+    can change the prompt on the way.
+    """
+    fd, spec = tempfile.mkstemp(prefix="cc-wez-", suffix=".json")
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        json.dump(claude_argv(prompt, permission_mode, model), f)
+    return [sys.executable, str(Path(__file__).resolve()), "run", spec]
+
+
+def find_git_bash():
+    """Git Bash next to git.exe. Plain `bash` on PATH can be WSL's."""
+    git = shutil.which("git")
+    for parent in Path(git).resolve().parents if git else []:
+        bash = parent / "bin" / "bash.exe"
+        if bash.is_file() and (parent / "cmd").is_dir():
+            return str(bash)
+    return None
+
+
+def cmd_run(args):
+    """Windows only: run claude from a spec file, then leave a shell open in the tab."""
+    with open(args.spec, encoding="utf-8") as f:
+        argv = json.load(f)
+    os.unlink(args.spec)
+    env = clean_spawn_env(os.environ)
+    exe = shutil.which(argv[0])
+    if exe:
+        try:
+            subprocess.call([exe, *argv[1:]], env=env)
+        except KeyboardInterrupt:
+            pass
+    else:
+        print(f"cc-wez: {argv[0]} not found on PATH", file=sys.stderr)
+    bash = find_git_bash()
+    return subprocess.call([bash, "-l", "-i"] if bash else ["powershell.exe", "-NoLogo"], env=env)
+
+
+def native_path(path):
+    """Accept Git Bash paths (/c/repos) on Windows."""
+    match = re.match(r"^/([A-Za-z])(/.*)?$", path) if IS_WINDOWS else None
+    return f"{match[1].upper()}:{match[2] or '/'}" if match else path
 
 
 # Variables Claude Code sets for its own child processes. `wezterm cli spawn`
@@ -216,6 +285,10 @@ def build_claude_command(prompt, permission_mode=None, model=None, shell="zsh"):
 # spawned from inside Claude would inherit the parent's session id, messaging
 # socket/token and child-session marker.
 _INHERITED_AGENT_VARS = {"CLAUDECODE", "AI_AGENT", "GIT_EDITOR", "NoDefaultCurrentDirectoryInExePath"}
+if IS_WINDOWS:
+    # Environment names are upper case in os.environ on Windows. MSYS_NO_PATHCONV is
+    # set by the Git Bash launcher for its own call only.
+    _INHERITED_AGENT_VARS |= {"NODEFAULTCURRENTDIRECTORYINEXEPATH", "MSYS_NO_PATHCONV"}
 
 
 def clean_spawn_env(environ):
@@ -281,7 +354,7 @@ def cmd_spawn(args):
         prompt = sys.stdin.read()
     prompt = (prompt or "").strip()
 
-    cwd = Path(args.cwd or os.getcwd()).expanduser().resolve()
+    cwd = Path(native_path(args.cwd or os.getcwd())).expanduser().resolve()
     if not cwd.is_dir():
         sys.exit(f"cc-wez: --cwd {cwd} is not a directory")
     if args.worktree:
@@ -290,7 +363,8 @@ def cmd_spawn(args):
     spawn_args = ["spawn", "--cwd", str(cwd)]
     if args.new_window:
         spawn_args.append("--new-window")
-    spawn_args += ["--", *build_claude_command(prompt, args.permission_mode, args.model)]
+    build = build_windows_command if IS_WINDOWS else build_claude_command
+    spawn_args += ["--", *build(prompt, args.permission_mode, args.model)]
     pane_id = int(wezterm_cli(*spawn_args, env=clean_spawn_env(os.environ)).strip())
 
     title = args.title or (args.worktree or cwd.name)
@@ -385,7 +459,16 @@ def cmd_send(args):
     return 0
 
 
+def use_utf8_stdio():
+    # Windows defaults to a legacy code page and CRLF
+    for stream in (sys.stdin, sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8", **({} if stream is sys.stdin else {"newline": "\n"}))
+
+
 def main(argv=None):
+    if IS_WINDOWS:
+        use_utf8_stdio()
     parser = argparse.ArgumentParser(prog="cc-wez", description=__doc__.splitlines()[0])
     sub = parser.add_subparsers(dest="cmd", required=True)
 
@@ -400,6 +483,9 @@ def main(argv=None):
     sp.add_argument("--model", help="passed to claude --model")
     sp.add_argument("--new-window", action="store_true", help="open in a new window")
 
+    rn = sub.add_parser("run", help="internal: what a spawned tab runs on Windows")
+    rn.add_argument("spec")
+
     lp = sub.add_parser("list", help="show tracked sessions")
     lp.add_argument("--json", action="store_true", help="machine-readable output")
 
@@ -408,7 +494,7 @@ def main(argv=None):
     sd.add_argument("text", nargs="?", help="message (default: read stdin)")
 
     args = parser.parse_args(argv)
-    return {"hook": cmd_hook, "spawn": cmd_spawn, "list": cmd_list, "send": cmd_send}[args.cmd](args)
+    return {"hook": cmd_hook, "spawn": cmd_spawn, "run": cmd_run, "list": cmd_list, "send": cmd_send}[args.cmd](args)
 
 
 if __name__ == "__main__":

@@ -8,6 +8,8 @@ local act = wezterm.action
 
 local M = {}
 
+local is_windows = wezterm.target_triple:find('windows', 1, true) ~= nil
+
 local STATES = {
   needs_input = { icon = '⚠', color = '#f9a825', rank = 1, label = 'needs input' },
   error = { icon = '✗', color = '#e53935', rank = 2, label = 'error' },
@@ -23,8 +25,9 @@ end
 
 local defaults = {
   state_dir = wezterm.home_dir .. '/.local/state/cc-wez/panes',
-  key = { key = 'J', mods = 'CMD|SHIFT' },
-  main_key = { key = 'M', mods = 'CMD|SHIFT' },
+  -- Windows keeps Win-key combinations for itself
+  key = { key = 'J', mods = is_windows and 'CTRL|ALT' or 'CMD|SHIFT' },
+  main_key = { key = 'M', mods = is_windows and 'CTRL|ALT' or 'CMD|SHIFT' },
   main_tab_title = 'Main',
   notify = true,
   -- Background of tabs whose Claude session is working; false to disable.
@@ -57,6 +60,11 @@ local function read_file(path)
 end
 
 local function is_claude_process(pane)
+  if is_windows then
+    -- WezTerm guesses the foreground process from the newest child there, which is
+    -- often a tool or MCP server that claude started. Trust the state file.
+    return true
+  end
   local ok, name = pcall(function()
     return pane:get_foreground_process_name()
   end)
@@ -77,7 +85,7 @@ local function scan()
   end
   local result = {}
   for _, path in ipairs(entries) do
-    local id = path:match '/(%d+)%.json$'
+    local id = path:match '[/\\](%d+)%.json$'
     if id then
       local content = read_file(path)
       local parsed_ok, rec = pcall(wezterm.json_parse, content or '')
@@ -120,7 +128,7 @@ local function basename(path)
   if type(path) ~= 'string' then
     return ''
   end
-  return path:match '([^/]+)/?$' or path
+  return path:match '([^/\\]+)[/\\]?$' or path
 end
 
 -- The most urgent session state among the given pane ids, or nil.

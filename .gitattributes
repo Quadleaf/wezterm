@@ -1,0 +1,2 @@
+# The scripts have shebangs, which break with Windows line endings
+* text=auto eol=lf

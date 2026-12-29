@@ -11,6 +11,10 @@ State comes from Claude Code hooks, so it is live: `working`, `needs_input`,
 
 If `$WEZTERM_PANE` is empty you are not inside WezTerm; say so and stop.
 
+On Windows, run `cc-wez` from the Bash tool (Git Bash), after
+`export PATH="$HOME/.local/bin:$PATH"`. Use `cc-wez send` for slash commands such as
+`/compact`; Git Bash turns them into file paths if you use `wezterm cli send-text`.
+
 ## Launch a session
 
 ```bash

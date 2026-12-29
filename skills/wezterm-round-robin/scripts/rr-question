@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """rr-question: show what a cc-wez worker tab is asking, and whether it is still open.
 
-Usage: rr-question [--screen N] [--json] PANE
+Usage: rr-question [--screen N] [--final] [--json] PANE
 
 Reads the pane's record from `cc-wez list --json`, finds the session
 transcript (~/.claude/projects/*/<session_id>.jsonl) and prints:
@@ -13,6 +13,7 @@ transcript (~/.claude/projects/*/<session_id>.jsonl) and prints:
     the tab, or dismissed), with the recorded answers;
   - anything a human typed or queued in that tab after the question was asked.
 With --screen N, also the last N non-blank lines of the visible tab.
+With --final, print only the worker's last message (for a finished tab).
 
 Run it immediately before typing an answer into a tab: the user sometimes
 answers in the tab directly.
@@ -40,15 +41,18 @@ def run(cmd, timeout=CLI_TIMEOUT):
     grandchild (spawned by cc-wez) is killed too, not left behind.
     """
     proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                            text=True, start_new_session=True)
+                            encoding="utf-8", errors="replace", start_new_session=True)
     try:
         out, err = proc.communicate(timeout=timeout)
         return proc.returncode, out, err
     except subprocess.TimeoutExpired:
-        try:
-            os.killpg(proc.pid, signal.SIGKILL)
-        except OSError:
-            pass
+        if os.name == "nt":
+            subprocess.run(["taskkill", "/T", "/F", "/PID", str(proc.pid)], capture_output=True)
+        else:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except OSError:
+                pass
         proc.communicate()
         return None, "", f"timed out after {timeout}s"
 
@@ -156,6 +160,21 @@ def scan(lines):
     return out
 
 
+def final_message(lines):
+    """The text of the last main-thread assistant message that has any."""
+    last = ""
+    for raw in lines:
+        try:
+            entry = json.loads(raw)
+        except ValueError:
+            continue
+        if isinstance(entry, dict) and entry.get("type") == "assistant" and not entry.get("isSidechain"):
+            blocks = (entry.get("message") or {}).get("content") or []
+            text = "\n".join(c.get("text", "") for c in blocks if isinstance(c, dict) and c.get("type") == "text")
+            last = text if text.strip() else last
+    return last
+
+
 def screen_tail(pane, n):
     wez = find_wezterm()
     if not wez:
@@ -207,15 +226,26 @@ def render(rec, transcript, info):
         print("\nno human input in this tab since the question")
 
 
+def cc_wez_command():
+    if os.name == "nt":
+        # Windows ignores shebangs, so run the repo's copy with this Python
+        return [sys.executable, str(Path(__file__).resolve().parents[3] / "bin" / "cc-wez")]
+    return [find_cc_wez()]
+
+
 def main(argv=None):
+    if os.name == "nt":
+        sys.stdout.reconfigure(encoding="utf-8", newline="\n")
+        sys.stderr.reconfigure(encoding="utf-8", newline="\n")
     ap = argparse.ArgumentParser(prog="rr-question", description=__doc__.splitlines()[0])
     ap.add_argument("pane", type=int)
     ap.add_argument("--screen", type=int, default=0, metavar="N",
                     help="also print the last N non-blank lines of the tab")
+    ap.add_argument("--final", action="store_true", help="print only the worker's last message")
     ap.add_argument("--json", action="store_true")
     args = ap.parse_args(argv)
 
-    rc, out, err = run([find_cc_wez(), "list", "--json"])
+    rc, out, err = run([*cc_wez_command(), "list", "--json"])
     if rc != 0:
         sys.exit(f"rr-question: cc-wez list failed: {err.strip()} (is the WezTerm GUI responding?)")
     rec = next((r for r in json.loads(out) if r.get("pane_id") == args.pane), None)
@@ -223,6 +253,13 @@ def main(argv=None):
         sys.exit(f"rr-question: pane {args.pane} is not tracked by cc-wez")
 
     transcript = find_transcript(rec["session_id"]) if rec.get("session_id") else None
+    if args.final:
+        if not transcript:
+            sys.exit("rr-question: transcript not found")
+        with open(transcript, encoding="utf-8", errors="replace") as f:
+            print(final_message(f))
+        return 0
+
     info = {"question": None, "status": "none", "resolution": None, "human_input": []}
     if transcript:
         with open(transcript, encoding="utf-8", errors="replace") as f:

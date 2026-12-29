@@ -33,7 +33,8 @@ SCRATCH=<your session scratchpad directory>   # shell vars don't persist between
 
 If `wezterm` is still not found, use the app binary directly:
 `/Applications/WezTerm.app/Contents/MacOS/wezterm` (macOS). Don't symlink it
-onto PATH; that breaks its GUI subcommands.
+onto PATH; that breaks its GUI subcommands. On Windows, read "Windows notes" below
+first.
 
 Keep a roster in your scratchpad (`$SCRATCH/round-robin.md`): one line per tab
 with pane id, title/ticket, what it's doing, open question, last decision
@@ -99,6 +100,9 @@ sitting on a question would make the loop return immediately, forever.
 - Arm it right after spawning, and **re-arm it every time you finish handling**
   a wake-up (including after "timeout"). If no watcher is running, nothing will
   wake you.
+- A quick worker can finish before the watcher is armed. It is then listed as
+  "already waiting" and won't fire. Read the armed output, and handle any tab
+  listed there that you haven't dealt with yet.
 - Only one watcher at a time. If you spawn a new tab, stop the old watcher
   (TaskStop) and re-arm with the new pane list, or use `--all`.
 - While it runs you can keep talking with the user; when it fires, handle it.
@@ -123,17 +127,17 @@ How to tell them apart:
 
 | What the tab shows | `cc-wez list` | Screen footer |
 |---|---|---|
-| Worker QUESTION | `needs_input`, `tool == "AskUserQuestion"` | `Enter to select · ↑/↓ to navigate · Esc to cancel` (multi-question: `Tab/Arrow keys to navigate`, header row `← ☐ A  ☐ B  ✔ Submit →`) |
+| Worker QUESTION | `needs_input`, `tool == "AskUserQuestion"` | `Enter to select · ↑/↓ to navigate · Esc to cancel` (wording and order vary by version; multi-question: `Tab/Arrow keys to navigate`, header row `← ☐ A  ☐ B  ✔ Submit →`) |
 | PERMISSION prompt | `needs_input`, `tool` = the tool asking (Bash, Edit, an MCP tool...) | `Do you want to ...?` with `1. Yes` / `2. Yes, and don't ask again...` / `3. No` |
 | Finished turn | `done` | empty `❯` prompt box |
 
-Both show the message "Claude needs your permission"; the `tool` field is what
-distinguishes them. For a `done` tab, read its final summary from the
+Both can show a permission message ("Claude needs your permission" or
+"Permission requested: AskUserQuestion"); the `tool` field is what distinguishes
+them. For a `done` tab, read its final summary from the
 transcript instead of the screen (the screen truncates):
 
 ```bash
-f=$(ls ~/.claude/projects/*/"$(cc-wez list --json | jq -r '.[]|select(.pane_id==<pane>).session_id')".jsonl)
-jq -r 'select(.type=="assistant") | .message.content[]? | select(.type=="text") | .text' "$f" | tail -c 4000
+$RR/rr-question <pane> --final
 ```
 
 The first "human input" in every worker transcript is the spawn brief itself.
@@ -251,6 +255,32 @@ only where the project is silent.
    prompt: `wezterm cli kill-pane --pane-id N`. If you're unsure whether the user
    still wants it open, ask first.
 5. Tell the user in one line: `Closed tab 93 (ABC-103): PR #123 merged, worktree removed.`
+
+## Windows notes
+
+Set up with `python install-windows.py` from the `wezterm` repo. Everything above
+works the same, except:
+
+- **Use the Bash tool (Git Bash), not PowerShell**, for every command here. `wezterm`
+  is on PATH. Keep the `export PATH=...` line from Setup: it finds `cc-wez` and a
+  `python3` launcher, which Windows itself doesn't have.
+- **Send slash commands with `cc-wez send`**, e.g. `cc-wez send --pane-id N "/compact"`.
+  Git Bash turns `/compact` into `C:/Program Files/Git/compact` if you pass it to
+  `wezterm cli send-text`. Arrow keys, Enter and Esc are fine with `send-text`.
+- **Paths:** `--cwd` accepts both `/c/repos/app` and `C:/repos/app`. Output shows
+  `C:\...` paths.
+- **Don't rely on `jq`**; it may not be installed. Use `rr-question --json` or
+  `--final`, or parse `cc-wez list --json` with `python`.
+- **A folder can't be deleted while a process is using it as its current folder.**
+  Removing a worktree fails with "Device or resource busy" or "Permission denied"
+  while a tab, dev server or build process started there is still running. Have the
+  worker stop its services and leave the folder, or close the tab, then remove the
+  worktree from elsewhere.
+- **Stale status:** if claude crashes, the tab keeps its last state until the tab
+  closes. If a tab looks stuck on `working`, check with `rr-question N --screen 15`.
+- After claude exits normally, the tab stays open in Git Bash and disappears from
+  `cc-wez list`.
+- The user's shortcuts are `CTRL+ALT+J` (picker) and `CTRL+ALT+M` (Main tab).
 
 ## Pitfalls (learned the hard way)
 

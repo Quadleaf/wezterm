@@ -2,6 +2,7 @@ import importlib.machinery
 import importlib.util
 import json
 import os
+import sys
 import tempfile
 import time
 import unittest
@@ -70,15 +71,21 @@ class WatchCheckTest(unittest.TestCase):
 class RunTimeoutTest(unittest.TestCase):
     def test_timeout_kills_grandchildren(self):
         with tempfile.TemporaryDirectory() as d:
-            pidfile = Path(d) / "pid"
-            # The shell's background child stands in for cc-wez's `wezterm cli` grandchild.
-            rc, _out, err = watch.run(["sh", "-c", f"sleep 30 & echo $! > {pidfile}; wait"], timeout=1)
+            marker = Path(d) / "marker"
+            # The child's own child stands in for cc-wez's `wezterm cli` grandchild.
+            late = f"import time; time.sleep(3); open({str(marker)!r}, 'w').close()"
+            parent = f"import subprocess, sys; subprocess.run([sys.executable, '-c', {late!r}])"
+            rc, _out, err = watch.run([sys.executable, "-c", parent], timeout=1)
             self.assertIsNone(rc)
             self.assertIn("timed out", err)
-            grandchild = int(pidfile.read_text())
-            time.sleep(0.2)
-            with self.assertRaises(ProcessLookupError):
-                os.kill(grandchild, 0)
+            time.sleep(3)
+            self.assertFalse(marker.exists(), "grandchild was left running")
+
+    def test_final_message(self):
+        def msg(text, **kw):
+            return json.dumps({"type": "assistant", "message": {"content": [{"type": "text", "text": text}]}, **kw})
+        lines = [msg("first"), msg("the summary"), msg("side", isSidechain=True), msg(""), "not json"]
+        self.assertEqual(question.final_message(lines), "the summary")
 
     def test_ok(self):
         self.assertEqual(question.run(["sh", "-c", "echo hi"]), (0, "hi\n", ""))
